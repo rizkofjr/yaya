@@ -56,7 +56,7 @@ jobs:
                                android:pathPrefix="/"
           diff --git a/app/src/main/java/com/lagradost/quicknovel/providers/NovelIdProvider.kt b/app/src/main/java/com/lagradost/quicknovel/providers/NovelIdProvider.kt
           new file mode 100644
-          index 0000000..4d82306
+          index 0000000..b39fa1f
           --- /dev/null
           +++ b/app/src/main/java/com/lagradost/quicknovel/providers/NovelIdProvider.kt
           @@ -0,0 +1,380 @@
@@ -317,7 +317,7 @@ jobs:
           +    private fun Document.textAfter(label: String): String? {
           +        val element = body().getAllElements()
           +            .firstOrNull { it.ownText().trim().startsWith(label) } ?: return null
-          +        fun String.value() = substringAfter(label).trimStart(' ', ':', '锛�').trim()
+          +        fun String.value() = substringAfter(label).trimStart(' ', ':', '\uFF1A').trim()
           +
           +        val value = element.text().value().ifEmpty {
           +            element.nextElementSibling()?.text()?.trim()
