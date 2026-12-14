@@ -1,0 +1,511 @@
+# QuickNovel v3.9.2 + sumber NovelID (https://novelid.org)
+#
+# Cara pakai: simpan file ini di repo GitHub milik Anda dengan nama
+#   .github/workflows/build-apk.yml
+# Setelah disimpan, build berjalan sendiri. APK-nya ada di tab "Actions".
+
+name: Build QuickNovel NovelID
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      ANDROID_USER_HOME: /home/runner/.android
+    steps:
+      - name: Ambil source QuickNovel v3.9.2
+        uses: actions/checkout@v7
+        with:
+          repository: LagradOst/QuickNovel
+          ref: v3.9.2
+
+      - name: Siapkan Java
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: 21
+
+      # Kunci tanda tangan yang sama di tiap build, supaya APK baru bisa menimpa yang lama
+      - name: Simpan kunci debug
+        uses: actions/cache@v6
+        with:
+          path: /home/runner/.android/debug.keystore
+          key: quicknovel-debug-keystore
+
+      - name: Tambahkan NovelID
+        run: |
+          cat > "$RUNNER_TEMP/novelid.patch" <<'AKHIR_PATCH'
+          diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+          index 534a9e0..e198d8d 100644
+          --- a/app/src/main/AndroidManifest.xml
+          +++ b/app/src/main/AndroidManifest.xml
+          @@ -173,6 +173,10 @@
+                               android:host="novelfire.net"
+                               android:pathPrefix="/"
+                               android:scheme="https" />
+          +                <data
+          +                    android:host="novelid.org"
+          +                    android:pathPrefix="/"
+          +                    android:scheme="https" />
+                           <data
+                               android:host="novelfull.com"
+                               android:pathPrefix="/"
+          diff --git a/app/src/main/java/com/lagradost/quicknovel/providers/NovelIdProvider.kt b/app/src/main/java/com/lagradost/quicknovel/providers/NovelIdProvider.kt
+          new file mode 100644
+          index 0000000..4d82306
+          --- /dev/null
+          +++ b/app/src/main/java/com/lagradost/quicknovel/providers/NovelIdProvider.kt
+          @@ -0,0 +1,380 @@
+          +package com.lagradost.quicknovel.providers
+          +
+          +import com.lagradost.quicknovel.ChapterData
+          +import com.lagradost.quicknovel.ErrorLoadingException
+          +import com.lagradost.quicknovel.HeadMainPageResponse
+          +import com.lagradost.quicknovel.LoadResponse
+          +import com.lagradost.quicknovel.MainAPI
+          +import com.lagradost.quicknovel.R
+          +import com.lagradost.quicknovel.ReleaseStatus
+          +import com.lagradost.quicknovel.SearchResponse
+          +import com.lagradost.quicknovel.fixUrlNull
+          +import com.lagradost.quicknovel.newChapterData
+          +import com.lagradost.quicknovel.newSearchResponse
+          +import com.lagradost.quicknovel.newStreamResponse
+          +import com.lagradost.quicknovel.synopsis
+          +import kotlinx.coroutines.async
+          +import kotlinx.coroutines.awaitAll
+          +import kotlinx.coroutines.coroutineScope
+          +import kotlinx.coroutines.delay
+          +import org.jsoup.Jsoup
+          +import org.jsoup.nodes.Document
+          +import org.jsoup.nodes.Element
+          +import java.util.IdentityHashMap
+          +
+          +/**
+          + * NovelID, novels in Indonesian.
+          + *
+          + * Everything is located through the shape of the URLs and the visible labels, not CSS classes.
+          + *
+          + * - List:    /genre/ and /genre/<genre>/, further pages at <list>/page/<n>/
+          + * - Novel:   /novel/<slug>, chapter list split into ?page=<n>
+          + * - Chapter: the chapter list links to /novel/<slug>/bab/<n>/, which only shows the home page.
+          + *            The text is served at /novel/<slug>/bab/<n>/<slug>
+          + */
+          +object NovelIdProvider : MainAPI() {
+          +    override val name = "NovelID"
+          +    override val mainUrl = "https://novelid.org"
+          +    override val lang = "id"
+          +    override val hasMainPage = true
+          +    override val iconId = R.drawable.ic_novelid
+          +    override val iconBackgroundId = R.color.colorPrimaryBlue
+          +
+          +    // "Komik" is left out on purpose, those are comics and not novels
+          +    override val tags = listOf(
+          +        "All" to "",
+          +        "Novel Translate" to "novel-translate",
+          +        "Terbaru" to "terbaru",
+          +        "Tamat" to "tamat",
+          +        "Aksi" to "aksi",
+          +        "Fantasi" to "fantasi",
+          +        "Horror" to "horror",
+          +        "Komedi" to "komedi",
+          +        "Motivasi" to "motivasi",
+          +        "Novel Anak" to "novel-anak",
+          +        "Religi" to "religi",
+          +        "Romantis" to "romantis",
+          +        "Sastra" to "sastra",
+          +    )
+          +
+          +    private const val CATALOG_CACHE_MS = 10 * 60 * 1000L
+          +    private const val PARALLEL_REQUESTS = 4
+          +
+          +    private val slugRegex = Regex("/novel/([^/?#]+)")
+          +    private val novelLinkRegex =
+          +        Regex("^(?:https?://(?:www\\.)?novelid\\.org)?/novel/([^/?#]+)/?$")
+          +    private val chapterRegex = Regex("/novel/([^/?#]+)/bab/(\\d+)")
+          +    private val listPageRegex = Regex("/page/(\\d+)")
+          +    private val chapterPageRegex = Regex("[?&]page=(\\d+)")
+          +    private val synopsisLabelRegex = Regex("Author\\s*:")
+          +    private val backgroundRegex = Regex("url\\(\\s*['\"]?(.+?)['\"]?\\s*\\)\\s*(?:;|$)")
+          +    private val phpWarningRegex = Regex(
+          +        "(?:<br\\s*/?>\\s*)?<b>\\s*(?:Warning|Notice|Deprecated)\\s*</b>\\s*:[^<]{0,300}" +
+          +                "<b>[^<]{0,300}\\.php\\s*</b>\\s*on line\\s*<b>\\s*\\d+\\s*</b>(?:\\s*<br\\s*/?>)?",
+          +        RegexOption.IGNORE_CASE
+          +    )
+          +    private val blockTags =
+          +        setOf("p", "div", "section", "article", "main", "td", "li", "blockquote", "body")
+          +    private val genreNames = listOf(
+          +        "Novel Translate", "Novel Anak", "Aksi", "Fantasi", "Horror", "Komedi", "Komik",
+          +        "Motivasi", "Religi", "Romantis", "Sastra"
+          +    )
+          +
+          +    private var cachedCatalog: List<SearchResponse> = emptyList()
+          +    private var cachedAt = 0L
+          +
+          +    // Addresses that do not exist show the home page instead of an error
+          +    private fun Document.isHomePage() = title().startsWith("NovelID")
+          +
+          +    /** Only letters and digits, to compare a title with its slug */
+          +    private fun String.key() = lowercase().filter { it.isLetterOrDigit() }
+          +
+          +    private fun listUrl(tag: String?, page: Int): String {
+          +        // Without a genre the site itself links page 2 as /genre//page/2/
+          +        val base = "$mainUrl/genre/${tag.orEmpty()}"
+          +        return when {
+          +            page > 1 -> "$base/page/$page/"
+          +            tag.isNullOrEmpty() -> base
+          +            else -> "$base/"
+          +        }
+          +    }
+          +
+          +    private fun Document.lastPage(selector: String, regex: Regex): Int =
+          +        select(selector)
+          +            .mapNotNull { regex.find(it.attr("href"))?.groupValues?.get(1)?.toIntOrNull() }
+          +            .maxOrNull() ?: 1
+          +
+          +    private fun imageOf(element: Element): String? {
+          +        val candidates = listOf("data-src", "data-original", "data-lazy-src", "src")
+          +            .map { element.attr(it) } +
+          +                listOfNotNull(backgroundRegex.find(element.attr("style"))?.groupValues?.get(1))
+          +        val image = candidates.firstOrNull {
+          +            it.contains("uploads/") && !it.contains("uploads/icons/")
+          +        } ?: return null
+          +        // Uploaded file names can contain spaces
+          +        return fixUrlNull(image)?.replace(" ", "%20")
+          +    }
+          +
+          +    private fun coverOf(link: Element, slug: String): String? {
+          +        var node = link
+          +        repeat(3) {
+          +            node.getAllElements().firstNotNullOfOrNull { imageOf(it) }?.let { return it }
+          +            // The page itself is too far: the site logo also lives under uploads/
+          +            val parent = node.parent()?.takeIf { it.tagName() != "body" } ?: return null
+          +            // Stop before the surrounding block also holds other novels
+          +            val onlyThisNovel = parent.select("a[href*=/novel/]")
+          +                .all { it.attr("href").trimEnd('/').endsWith("/$slug") }
+          +            if (!onlyThisNovel) return null
+          +            node = parent
+          +        }
+          +        return null
+          +    }
+          +
+          +    /** A card also holds the genre, status and view count, so pick the part matching the slug */
+          +    private fun titleOf(links: List<Element>, slug: String): String {
+          +        val wanted = slug.key()
+          +        val texts = links.flatMap { link ->
+          +            link.getAllElements().flatMap { listOf(it.ownText(), it.attr("alt"), it.attr("title")) }
+          +        }.map { it.trim() }.filter { it.isNotEmpty() }
+          +
+          +        texts.firstOrNull { it.key() == wanted }?.let { return it }
+          +
+          +        for (link in links) {
+          +            val words = link.text().split(' ')
+          +            for (i in words.indices) {
+          +                val prefix = words.take(i + 1).joinToString(" ")
+          +                if (prefix.key() == wanted) return prefix
+          +            }
+          +        }
+          +
+          +        return texts.firstOrNull { text ->
+          +            text.length > 2 && text.any { it.isLetter() } && !text.contains('|') &&
+          +                    text != "Tamat" && text !in genreNames
+          +        } ?: slug.split('-').joinToString(" ") { word -> word.replaceFirstChar { it.uppercase() } }
+          +    }
+          +
+          +    private fun Document.parseNovels(): List<SearchResponse> =
+          +        select("a[href*=/novel/]")
+          +            .mapNotNull { link ->
+          +                val match = novelLinkRegex.find(link.attr("href").trim()) ?: return@mapNotNull null
+          +                match.groupValues[1] to link
+          +            }
+          +            .groupBy({ it.first }, { it.second })
+          +            .map { (slug, links) ->
+          +                newSearchResponse(name = titleOf(links, slug), url = "$mainUrl/novel/$slug") {
+          +                    posterUrl = links.firstNotNullOfOrNull { coverOf(it, slug) }
+          +                }
+          +            }
+          +
+          +    override suspend fun loadMainPage(
+          +        page: Int,
+          +        mainCategory: String?,
+          +        orderBy: String?,
+          +        tag: String?,
+          +    ): HeadMainPageResponse {
+          +        val url = listUrl(tag, page)
+          +        val document = app.get(url).document
+          +        // The list scrolls endlessly, so return nothing once the site has no such page
+          +        val novels = if (page > document.lastPage("a[href*=/page/]", listPageRegex)) {
+          +            emptyList()
+          +        } else {
+          +            document.parseNovels()
+          +        }
+          +        return HeadMainPageResponse(url, novels)
+          +    }
+          +
+          +    /**
+          +     * Requests pages a few at a time. Unlike `amap`, a failed request is thrown to the caller
+          +     * without also cancelling the caller's coroutine (and other providers' searches with it).
+          +     */
+          +    private suspend fun <T> fetchPages(pages: IntRange, fetch: suspend (Int) -> T): List<T> =
+          +        pages.chunked(PARALLEL_REQUESTS).flatMap { chunk ->
+          +            coroutineScope { chunk.map { async { fetch(it) } }.awaitAll() }
+          +        }
+          +
+          +    // The site has no search page, so the titles of the complete list are searched instead
+          +    private suspend fun catalog(): List<SearchResponse> {
+          +        if (cachedCatalog.isNotEmpty() && System.currentTimeMillis() - cachedAt < CATALOG_CACHE_MS) {
+          +            return cachedCatalog
+          +        }
+          +        val first = app.get(listUrl("", 1)).document
+          +        val rest = fetchPages(2..first.lastPage("a[href*=/page/]", listPageRegex)) {
+          +            app.get(listUrl("", it)).document
+          +        }
+          +        val novels = (listOf(first) + rest).flatMap { it.parseNovels() }.distinctBy { it.url }
+          +
+          +        cachedCatalog = novels
+          +        cachedAt = System.currentTimeMillis()
+          +        return novels
+          +    }
+          +
+          +    override suspend fun search(query: String): List<SearchResponse> {
+          +        val words = query.lowercase().split(' ').filter { it.isNotBlank() }
+          +        if (words.isEmpty()) return emptyList()
+          +        return catalog().filter { novel ->
+          +            val title = novel.name.lowercase()
+          +            words.all { title.contains(it) }
+          +        }
+          +    }
+          +
+          +    private suspend fun chapterListPage(url: String): Document {
+          +        repeat(3) { attempt ->
+          +            val document = app.get(url).document
+          +            if (document.selectFirst("a[href*=/bab/]") != null) return document
+          +            delay(1000L * (attempt + 1))
+          +        }
+          +        // Better to fail than to silently return a chapter list with a hole in it
+          +        throw ErrorLoadingException("Failed to load the chapter list, please try again")
+          +    }
+          +
+          +    private fun parseChapters(pages: List<Document>, slug: String): List<ChapterData> {
+          +        val titles = sortedMapOf<Int, String>()
+          +        val links = pages.flatMap { it.select("a[href*=/bab/]") }
+          +            .filter { it.attr("href").contains("/novel/$slug/bab/") }
+          +        for (link in links) {
+          +            val number = chapterRegex.find(link.attr("href"))?.groupValues?.get(2)?.toIntOrNull()
+          +                ?: continue
+          +            val text = link.text().trim()
+          +            // List entries read "<number> <title>", buttons like "Mulai lihat EP.1" do not
+          +            if (text.startsWith("$number")) {
+          +                titles[number] = text.removePrefix("$number").trim()
+          +                    .replaceFirst(Regex("^$number\\s*[.,:)\\-]\\s+"), "")
+          +            } else if (number !in titles) {
+          +                titles[number] = ""
+          +            }
+          +        }
+          +        return titles.map { (number, title) ->
+          +            newChapterData(
+          +                name = if (title.isEmpty()) "Bab $number" else "Bab $number - $title",
+          +                url = "$mainUrl/novel/$slug/bab/$number/$slug"
+          +            )
+          +        }
+          +    }
+          +
+          +    /** Text following a label, whether it shares the element or sits right after it */
+          +    private fun Document.textAfter(label: String): String? {
+          +        val element = body().getAllElements()
+          +            .firstOrNull { it.ownText().trim().startsWith(label) } ?: return null
+          +        fun String.value() = substringAfter(label).trimStart(' ', ':', '锛�').trim()
+          +
+          +        val value = element.text().value().ifEmpty {
+          +            element.nextElementSibling()?.text()?.trim()
+          +                ?: element.parent()?.ownText()?.value().orEmpty()
+          +        }
+          +        return value.takeIf { it.isNotEmpty() && it.length < 80 }
+          +    }
+          +
+          +    /** The synopsis follows the "Author:" heading */
+          +    private fun synopsisOf(document: Document): String? {
+          +        var node: Element? = document.body().getAllElements()
+          +            .firstOrNull { synopsisLabelRegex.containsMatchIn(it.ownText()) }
+          +        var text = ""
+          +        while (node != null && text.length < 40) {
+          +            val label = synopsisLabelRegex.find(node.text())
+          +            text = if (label == null) "" else node.text().substring(label.range.last + 1).trim()
+          +            if (text.length < 40) text = node.nextElementSibling()?.text().orEmpty()
+          +            node = node.parent()
+          +        }
+          +        return text
+          +            .substringBefore("Karya ini diterbitkan")
+          +            .substringBefore("Mulai lihat")
+          +            .trim()
+          +            .ifEmpty { null }
+          +    }
+          +
+          +    private fun genresOf(document: Document): List<String> {
+          +        val label = document.body().getAllElements().firstOrNull {
+          +            it.ownText().trim().trimEnd(':', ' ') == "Genre" && it.closest("a, nav, header") == null
+          +        } ?: return emptyList()
+          +
+          +        return listOfNotNull(label.nextElementSibling()?.text(), label.parent()?.text()?.take(80))
+          +            .map { text -> genreNames.filter { text.contains(it, ignoreCase = true) } }
+          +            .firstOrNull { it.isNotEmpty() }
+          +            .orEmpty()
+          +    }
+          +
+          +    private fun statusOf(document: Document): ReleaseStatus? {
+          +        val labels = document.body().getAllElements()
+          +            .filter { it.closest("a, nav, header") == null }
+          +            .map { it.ownText().trim().lowercase() }
+          +            .toSet()
+          +        return when {
+          +            "tamat" in labels -> ReleaseStatus.Completed
+          +            listOf("ongoing", "on going", "bersambung", "berlangsung")
+          +                .any { it in labels } -> ReleaseStatus.Ongoing
+          +
+          +            else -> null
+          +        }
+          +    }
+          +
+          +    override suspend fun load(url: String): LoadResponse {
+          +        val slug = slugRegex.find(url)?.groupValues?.get(1)
+          +            ?: throw ErrorLoadingException("Not a NovelID novel")
+          +        val novelUrl = "$mainUrl/novel/$slug"
+          +        val document = app.get(novelUrl).document
+          +        if (document.isHomePage()) throw ErrorLoadingException("Novel not found")
+          +
+          +        val title = document.title().substringBeforeLast(" - NovelID").trim()
+          +        val otherPages = fetchPages(2..document.lastPage("a[href*='?page=']", chapterPageRegex)) {
+          +            chapterListPage("$novelUrl?page=$it")
+          +        }
+          +        val chapters = parseChapters(listOf(document) + otherPages, slug)
+          +
+          +        val images = document.select("img")
+          +        val cover = images.filter { it.attr("alt").key() == title.key() }
+          +            .firstNotNullOfOrNull { imageOf(it) }
+          +            ?: images.firstNotNullOfOrNull { image ->
+          +                imageOf(image)?.takeIf { it.contains("uploads/author/") }
+          +            }
+          +
+          +        return newStreamResponse(name = title, url = novelUrl, data = chapters) {
+          +            posterUrl = cover
+          +            author = document.textAfter("Nama Author")
+          +            synopsis = synopsisOf(document)?.synopsis()
+          +            tags = genresOf(document)
+          +            status = statusOf(document)
+          +        }
+          +    }
+          +
+          +    /** The story is the block holding the most text that is not a link */
+          +    private fun storyOf(html: String): String? {
+          +        // The site prints PHP warnings into the page, remove them before weighing the text
+          +        val body = Jsoup.parse(html.replace(phpWarningRegex, "")).body()
+          +        body.select("script, style, noscript, iframe, form, select, button, input, nav, header, footer, svg, ins")
+          +            .remove()
+          +
+          +        val scores = IdentityHashMap<Element, Double>()
+          +        for (element in body.getAllElements()) {
+          +            val length = element.ownText().trim().length
+          +            if (length == 0 || element.closest("a") != null) continue
+          +            var block: Element? = element
+          +            while (block != null && block.tagName() !in blockTags) block = block.parent()
+          +            // Paragraphs count for the block that holds them
+          +            if (block?.tagName() == "p") block = block.parent()
+          +            val target = block ?: continue
+          +            scores[target] = (scores[target] ?: 0.0) + length
+          +            target.parent()?.let { scores[it] = (scores[it] ?: 0.0) + length / 2.0 }
+          +        }
+          +        val story = scores.maxByOrNull { it.value }?.key ?: return null
+          +
+          +        story.select("a[href*=/bab/], a[href*=play.google.com], a[href*=adjust.com]").remove()
+          +        return story.html().ifBlank { null }
+          +    }
+          +
+          +    override suspend fun loadHtml(url: String): String? {
+          +        val match = chapterRegex.find(url)
+          +        val addresses = if (match == null) {
+          +            listOf(url)
+          +        } else {
+          +            val (slug, number) = match.destructured
+          +            val base = "$mainUrl/novel/$slug/bab/$number/"
+          +            listOf(base + slug, base)
+          +        }
+          +
+          +        for (address in addresses) {
+          +            val response = app.get(address)
+          +            if (!response.document.isHomePage()) return storyOf(response.text)
+          +        }
+          +        return null
+          +    }
+          +}
+          diff --git a/app/src/main/java/com/lagradost/quicknovel/util/Apis.kt b/app/src/main/java/com/lagradost/quicknovel/util/Apis.kt
+          index c457eed..6e93e9b 100644
+          --- a/app/src/main/java/com/lagradost/quicknovel/util/Apis.kt
+          +++ b/app/src/main/java/com/lagradost/quicknovel/util/Apis.kt
+          @@ -44,6 +44,7 @@ import com.lagradost.quicknovel.providers.NovelFireProvider
+           import com.lagradost.quicknovel.providers.NovelFranceProvider
+           import com.lagradost.quicknovel.providers.NovelFullNETProvider
+           import com.lagradost.quicknovel.providers.NovelFullProvider
+          +import com.lagradost.quicknovel.providers.NovelIdProvider
+           import com.lagradost.quicknovel.providers.NovelLightProvider
+           import com.lagradost.quicknovel.providers.NovelManiaProvider
+           import com.lagradost.quicknovel.providers.NovelPhoenixProvider
+          @@ -120,6 +121,7 @@ class Apis {
+                       NovelFireProvider,
+                       NovelFullNETProvider,
+                       NovelFullProvider,
+          +            NovelIdProvider,
+                       NovelLightProvider,
+                       NovelManiaProvider,
+                       NovelFranceProvider,
+          @@ -279,7 +281,8 @@ class Apis {
+                   fun Context.getApiProviderLangSettings(): HashSet<String> {
+                       val settingsManager = PreferenceManager.getDefaultSharedPreferences(this)
+                       val hashSet = HashSet<String>()
+          -            hashSet.add("en") // def is only en
+          +            hashSet.add("en") // default: English and Indonesian
+          +            hashSet.add("id")
+                       val list = settingsManager.getStringSet(
+                           this.getString(R.string.provider_lang_key),
+                           hashSet.toMutableSet()
+          diff --git a/app/src/main/res/drawable/ic_novelid.xml b/app/src/main/res/drawable/ic_novelid.xml
+          new file mode 100644
+          index 0000000..ff3932e
+          --- /dev/null
+          +++ b/app/src/main/res/drawable/ic_novelid.xml
+          @@ -0,0 +1,18 @@
+          +<?xml version="1.0" encoding="utf-8"?>
+          +<vector xmlns:android="http://schemas.android.com/apk/res/android"
+          +    android:width="48dp"
+          +    android:height="48dp"
+          +    android:viewportWidth="48"
+          +    android:viewportHeight="48">
+          +    <!-- Left and right page of an open book -->
+          +    <path
+          +        android:fillColor="#FFFFFFFF"
+          +        android:pathData="M6,12C11,9 18,9 23,13V38C18,35 11,35 6,37Z" />
+          +    <path
+          +        android:fillColor="#FFFFFFFF"
+          +        android:pathData="M42,12C37,9 30,9 25,13V38C30,35 37,35 42,37Z" />
+          +    <!-- Lines of text -->
+          +    <path
+          +        android:fillColor="#FF5664B7"
+          +        android:pathData="M10,17H19V19H10ZM10,22H19V24H10ZM10,27H16V29H10ZM29,17H38V19H29ZM29,22H38V24H29ZM29,27H35V29H29Z" />
+          +</vector>
+          AKHIR_PATCH
+          git apply --whitespace=nowarn "$RUNNER_TEMP/novelid.patch"
+
+      - name: Build APK
+        run: |
+          mkdir -p "$ANDROID_USER_HOME"
+          ./gradlew assembleDebug --no-daemon
+          cp "$(find app/build/outputs/apk/debug -name '*.apk' | head -n 1)" QuickNovel-NovelID.apk
+
+      - name: Unggah APK
+        uses: actions/upload-artifact@v7
+        with:
+          path: QuickNovel-NovelID.apk
+          archive: false
+          if-no-files-found: error
