@@ -1,10 +1,10 @@
-# QuickNovel v3.9.2 + sumber NovelID (https://novelid.org)
+# QuickNovel v3.9.2 + sumber NovelID (https://novelid.org) + perbaikan SakuraNovel (https://sakuranovel.id)
 #
 # Cara pakai: simpan file ini di repo GitHub milik Anda dengan nama
 #   .github/workflows/build-apk.yml
 # Setelah disimpan, build berjalan sendiri. APK-nya ada di tab "Actions".
 
-name: Build QuickNovel NovelID
+name: Build QuickNovel NovelID dan SakuraNovel
 
 on:
   push:
@@ -36,9 +36,9 @@ jobs:
           path: /home/runner/.android/debug.keystore
           key: quicknovel-debug-keystore
 
-      - name: Tambahkan NovelID
+      - name: Tambahkan NovelID dan perbaiki SakuraNovel
         run: |
-          cat > "$RUNNER_TEMP/novelid.patch" <<'AKHIR_PATCH'
+          cat > "$RUNNER_TEMP/quicknovel.patch" <<'AKHIR_PATCH'
           diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
           index 534a9e0..e198d8d 100644
           --- a/app/src/main/AndroidManifest.xml
@@ -440,6 +440,553 @@ jobs:
           +        return null
           +    }
           +}
+          diff --git a/app/src/main/java/com/lagradost/quicknovel/providers/SakuraNovelProvider.kt b/app/src/main/java/com/lagradost/quicknovel/providers/SakuraNovelProvider.kt
+          index b0e1955..5ea2c8c 100644
+          --- a/app/src/main/java/com/lagradost/quicknovel/providers/SakuraNovelProvider.kt
+          +++ b/app/src/main/java/com/lagradost/quicknovel/providers/SakuraNovelProvider.kt
+          @@ -1,11 +1,59 @@
+           package com.lagradost.quicknovel.providers
+           
+          -import com.lagradost.quicknovel.*
+          +import com.lagradost.quicknovel.ChapterData
+          +import com.lagradost.quicknovel.ErrorLoadingException
+          +import com.lagradost.quicknovel.HeadMainPageResponse
+          +import com.lagradost.quicknovel.LoadResponse
+          +import com.lagradost.quicknovel.MainAPI
+          +import com.lagradost.quicknovel.MainActivity
+          +import com.lagradost.quicknovel.R
+          +import com.lagradost.quicknovel.Score
+          +import com.lagradost.quicknovel.SearchResponse
+          +import com.lagradost.quicknovel.fixUrlNull
+          +import com.lagradost.quicknovel.newChapterData
+          +import com.lagradost.quicknovel.newSearchResponse
+          +import com.lagradost.quicknovel.newStreamResponse
+          +import com.lagradost.quicknovel.setStatus
+          +import com.lagradost.quicknovel.synopsis
+          +import kotlinx.coroutines.CancellationException
+          +import org.jsoup.nodes.Document
+          +import org.jsoup.nodes.Element
+          +import java.net.URLEncoder
+          +import java.util.IdentityHashMap
+           
+          -object SakuraNovelProvider : IndoWebNovelAPI() {
+          +/**
+          + * SakuraNovel, novels in Indonesian.
+          + *
+          + * The site changes its markup now and then (the wrapper around the chapter text even gets a new
+          + * class name from time to time), so every page is read in several ways, from the most specific
+          + * selector down to a guess based on the text itself. When nothing is found the error says what the
+          + * site sent back, instead of silently showing an empty list.
+          + *
+          + * - List:    /advanced-search/page/<n>/?...  (or /series/page/<n>/ and /genre/<genre>/page/<n>/)
+          + * - Search:  /?s=<query>, with the site's own live search (wp-admin/admin-ajax.php) as a fallback
+          + * - Novel:   /series/<slug>/ with the whole chapter list on the same page, newest first
+          + * - Chapter: /<slug>-ch-<number>-<title>/
+          + *
+          + * Cloudflare: pages are first requested without the WebView based solver, since most of the time the
+          + * site answers normally. Only when a real challenge page comes back the solver is used from then on.
+          + */
+          +object SakuraNovelProvider : MainAPI() {
+               override val name = "SakuraNovel"
+               override val mainUrl = "https://sakuranovel.id"
+          +    override val lang = "id"
+          +    override val hasMainPage = true
+               override val iconId = R.drawable.ic_sakuranovel
+          +    override val iconBackgroundId = R.color.lightItemBackground
+          +    override val usesCloudFlareKiller = true
+          +
+          +    override val orderBys = listOf(
+          +        "Update terbaru" to "update",
+          +        "Baru ditambahkan" to "latest",
+          +        "Populer" to "popular",
+          +        "Rating" to "rating",
+          +        "A-Z" to "title",
+          +    )
+          +
+               override val tags = listOf(
+                   "All" to "",
+                   "Action" to "action",
+          @@ -19,6 +67,7 @@ object SakuraNovelProvider : IndoWebNovelAPI() {
+                   "Harem" to "harem",
+                   "Historical" to "historical",
+                   "Horror" to "horror",
+          +        "Josei" to "josei",
+                   "Martial Arts" to "martial-arts",
+                   "Mature" to "mature",
+                   "Mecha" to "mecha",
+          @@ -31,7 +80,472 @@ object SakuraNovelProvider : IndoWebNovelAPI() {
+                   "Shoujo" to "shoujo",
+                   "Shounen" to "shounen",
+                   "Slice of Life" to "slice-of-life",
+          +        "Smut" to "smut",
+                   "Supernatural" to "supernatural",
+                   "Tragedy" to "tragedy",
+          +        "Wuxia" to "wuxia",
+          +        "Xianxia" to "xianxia",
+          +        "Xuanhuan" to "xuanhuan",
+          +    )
+          +
+          +    // Cards in lists: browse, search, the home page and the live search box
+          +    private const val CARDS = ".flexbox2-item, .flexbox3-item, .flexbox-item, .searchbox"
+          +
+          +    // Tells the Cloudflare solver that the real page has arrived: any link to the site itself, which a
+          +    // Cloudflare page never has. It must not depend on the layout of the site, or the solver would
+          +    // keep waiting (up to a minute) whenever the layout changes
+          +    private const val SITE_LINK =
+          +        "a[href*=\"sakuranovel.id/\"], a[href^=\"/series/\"], a[href^=\"/genre/\"]"
+          +
+          +    private val titleSelectors = listOf(
+          +        ".flexbox2-title span", ".flexbox2-title", ".searchbox-title", ".flexbox-title",
+          +        ".title a", ".title"
+          +    )
+          +    private val chapterSelectors = listOf(
+          +        ".series-chapterlists li .flexch-infoz a",
+          +        ".series-chapterlists li a",
+          +        ".flexch-infoz a",
+          +        ".series-flexright li a",
+          +    )
+          +    private val countries = listOf("china", "jepang", "korea", "unknown")
+          +    private val storyWrappers = listOf(
+          +        // The class is not a typo, it is how the site names the wrapper
+          +        ".tldariinggrissendiribrojangancopy .entry-content",
+          +        ".tldariinggrissendiribrojangancopy",
+          +        ".entry-content",
+               )
+          +    private const val JUNK = "script, style, noscript, iframe, ins, form, input, button, select, " +
+          +            "textarea, svg, .adsbygoogle, .code-block, .sharedaddy, .entry-pagination, " +
+          +            ".reader-settings, .showsetting, .ads, .comment, #comments"
+          +    private const val PROMO = "baca novel lain di sakuranovel"
+          +    private val blockTags =
+          +        setOf("p", "div", "section", "article", "main", "td", "li", "blockquote", "body")
+          +
+          +    private val seriesUrlRegex = Regex(
+          +        "^(?:https?://(?:www\\.)?sakuranovel\\.id)?/series/([^/?#]+)/?(?:[?#].*)?$",
+          +        RegexOption.IGNORE_CASE
+          +    )
+          +    private val chapterUrlRegex = Regex(
+          +        "^(?:https?://(?:www\\.)?sakuranovel\\.id)?/(?!series/|genre/|page/|advanced-search|wp-|tag/|author/|category/|feed)[^/?#]*\\d[^/?#]*/?$",
+          +        RegexOption.IGNORE_CASE
+          +    )
+          +    private val chapterNumberRegex = Regex(
+          +        "(?:^|[-_/ ])(?:ch|chapter|bab|ep|episode)[-_ ]?(\\d+)",
+          +        RegexOption.IGNORE_CASE
+          +    )
+          +    private val suffixRegex = Regex("\\s*Bahasa Indonesia\\s*$", RegexOption.IGNORE_CASE)
+          +    private val spaceRegex = Regex("\\s+")
+          +    private val challengeTitleRegex =
+          +        Regex("<title>\\s*(?:just a moment|attention required)", RegexOption.IGNORE_CASE)
+          +    private val challengeMarkers = listOf(
+          +        "_cf_chl_opt", "id=\"challenge-form\"", "id=\"challenge-running\"",
+          +        "id=\"cf-challenge-running\"", "cf-browser-verification"
+          +    )
+          +
+          +    // ---------------------------------------------------------------------------------------------
+          +    // Requests
+          +    // ---------------------------------------------------------------------------------------------
+          +
+          +    private val plain get() = MainActivity.app
+          +    private val solver get() = MainActivity.appWithInterceptor
+          +
+          +    // Set once the site has shown a Cloudflare challenge, from then on the solver is used
+          +    private var solverNeeded = false
+          +
+          +    // Set when the browse list had to be read from /series/ because advanced search showed nothing
+          +    private var catalogMode = false
+          +
+          +    private fun String.looksBlocked(): Boolean =
+          +        challengeMarkers.any { contains(it) } || challengeTitleRegex.containsMatchIn(take(4000))
+          +
+          +    private suspend fun fetch(url: String): Document {
+          +        var response = if (solverNeeded) {
+          +            solver.get(url, cloudflareHeaders(waitSelector = SITE_LINK))
+          +        } else {
+          +            plain.get(url)
+          +        }
+          +        if (response.text.looksBlocked()) {
+          +            solverNeeded = true
+          +            response = solver.get(url, cloudflareHeaders(waitSelector = SITE_LINK))
+          +            if (response.text.looksBlocked()) {
+          +                throw ErrorLoadingException(
+          +                    "SakuraNovel meminta pemeriksaan Cloudflare yang belum lolos. " +
+          +                            "Coba lagi sebentar lagi."
+          +                )
+          +            }
+          +        }
+          +        return response.document
+          +    }
+          +
+          +    private fun describe(document: Document): String =
+          +        "halaman \"${document.title().take(50)}\", ${document.body().text().length} huruf"
+          +
+          +    // ---------------------------------------------------------------------------------------------
+          +    // Small helpers
+          +    // ---------------------------------------------------------------------------------------------
+          +
+          +    private fun String.tidy(): String = replace('\u00A0', ' ').replace(spaceRegex, " ").trim()
+          +
+          +    private fun String?.orNullIfEmpty(): String? = this?.tidy()?.takeIf { it.isNotEmpty() }
+          +
+          +    private fun seriesSlug(href: String): String? =
+          +        seriesUrlRegex.find(href.trim())?.groupValues?.get(1)?.takeIf { it != "page" }
+          +
+          +    private fun imageOf(image: Element): String? {
+          +        val raw = listOf("data-src", "data-lazy-src", "data-original", "src")
+          +            .map { image.attr(it).trim() }
+          +            .firstOrNull { it.isNotEmpty() && !it.startsWith("data:") }
+          +            ?: image.attr("srcset").trim().substringBefore(",").substringBefore(" ").trim()
+          +                .takeIf { it.isNotEmpty() && !it.startsWith("data:") }
+          +            ?: return null
+          +        return fixUrlNull(raw)
+          +    }
+          +
+          +    private fun coverOf(scope: Element): String? =
+          +        scope.select("img").firstNotNullOfOrNull { imageOf(it) }
+          +
+          +    // ---------------------------------------------------------------------------------------------
+          +    // Lists
+          +    // ---------------------------------------------------------------------------------------------
+          +
+          +    private fun titleOrNull(card: Element, link: Element): String? =
+          +        titleSelectors.firstNotNullOfOrNull { card.selectFirst(it)?.text().orNullIfEmpty() }
+          +            ?: link.attr("title").orNullIfEmpty()
+          +            ?: card.selectFirst("img[alt]")?.attr("alt").orNullIfEmpty()
+          +            ?: link.text().orNullIfEmpty()
+          +
+          +    /** "isekai-nonbiri-nouka" -> "Isekai Nonbiri Nouka", only when the page shows no real title */
+          +    private fun titleFromSlug(slug: String): String =
+          +        slug.split('-').joinToString(" ") { word -> word.replaceFirstChar { it.uppercase() } }
+          +
+          +    private fun Document.parseCards(): List<SearchResponse> {
+          +        val found = LinkedHashMap<String, SearchResponse>()
+          +        fun add(slug: String, title: String, cover: String?) {
+          +            if (slug !in found) {
+          +                found[slug] = newSearchResponse(name = title, url = "$mainUrl/series/$slug/") {
+          +                    posterUrl = cover
+          +                }
+          +            }
+          +        }
+          +
+          +        for (card in select(CARDS)) {
+          +            // A card of the latest updates also links to chapters, only the novel link counts
+          +            val link = card.select("a[href]").firstOrNull { seriesSlug(it.attr("href")) != null }
+          +                ?: continue
+          +            val slug = seriesSlug(link.attr("href")) ?: continue
+          +            add(slug, titleOrNull(card, link) ?: titleFromSlug(slug), coverOf(card))
+          +        }
+          +        if (found.isNotEmpty()) return found.values.toList()
+          +
+          +        // The cards changed: any link to a novel page will do. A novel is often linked twice (the
+          +        // cover and the title), the title is taken from whichever link has one
+          +        val links = LinkedHashMap<String, MutableList<Element>>()
+          +        for (link in select("a[href]")) {
+          +            val slug = seriesSlug(link.attr("href")) ?: continue
+          +            links.getOrPut(slug) { ArrayList() }.add(link)
+          +        }
+          +        for ((slug, group) in links) {
+          +            val title = group.firstNotNullOfOrNull { titleOrNull(it, it)?.takeIf { t -> t.any(Char::isLetter) } }
+          +                ?: titleFromSlug(slug)
+          +            add(slug, title, group.firstNotNullOfOrNull { coverOf(it) })
+          +        }
+          +        return found.values.toList()
+          +    }
+          +
+          +    private fun advancedUrl(page: Int, order: String, genre: String): String {
+          +        val url = StringBuilder("$mainUrl/advanced-search/page/$page/?title&author&yearx&status=&type=&order=$order")
+          +        for (country in countries) url.append("&country%5B%5D=").append(country)
+          +        if (genre.isNotEmpty()) url.append("&genre%5B%5D=").append(genre)
+          +        return url.toString()
+          +    }
+          +
+          +    private fun catalogUrl(page: Int, genre: String): String {
+          +        val base = if (genre.isEmpty()) "$mainUrl/series/" else "$mainUrl/genre/$genre/"
+          +        return if (page > 1) "${base}page/$page/" else base
+          +    }
+          +
+          +    override suspend fun loadMainPage(
+          +        page: Int,
+          +        mainCategory: String?,
+          +        orderBy: String?,
+          +        tag: String?,
+          +    ): HeadMainPageResponse {
+          +        val genre = tag.orEmpty()
+          +        val advanced = advancedUrl(page, orderBy?.takeIf { it.isNotBlank() } ?: "update", genre)
+          +        val catalog = catalogUrl(page, genre)
+          +        // Later pages stay with the list that worked on the first page, or pages would repeat
+          +        val urls = when {
+          +            page == 1 -> listOf(advanced, catalog)
+          +            catalogMode -> listOf(catalog)
+          +            else -> listOf(advanced)
+          +        }
+          +
+          +        val seen = ArrayList<String>()
+          +        for (url in urls) {
+          +            val document = fetch(url)
+          +            val novels = document.parseCards()
+          +            if (novels.isNotEmpty()) {
+          +                if (page == 1) catalogMode = url == catalog
+          +                return HeadMainPageResponse(url, novels)
+          +            }
+          +            seen.add((if (url == catalog) "katalog" else "pencarian lanjutan") + ": " + describe(document))
+          +        }
+          +
+          +        // Past the last page, or a genre without novels
+          +        if (page > 1 || genre.isNotEmpty()) return HeadMainPageResponse(urls.last(), emptyList())
+          +        throw ErrorLoadingException("Daftar novel kosong (${seen.joinToString("; ")})")
+          +    }
+          +
+          +    override suspend fun search(query: String): List<SearchResponse> {
+          +        val text = query.trim()
+          +        if (text.isEmpty()) return emptyList()
+          +
+          +        val results = fetch("$mainUrl/?s=${URLEncoder.encode(text, "UTF-8")}").parseCards()
+          +        if (results.isNotEmpty()) return results
+          +
+          +        // The search box of the site answers with a small list of its own
+          +        val client = if (solverNeeded) solver else plain
+          +        val live = try {
+          +            client.post(
+          +                "$mainUrl/wp-admin/admin-ajax.php",
+          +                headers = client.defaultHeaders + mapOf(
+          +                    "X-Requested-With" to "XMLHttpRequest",
+          +                    "Referer" to "$mainUrl/"
+          +                ),
+          +                data = mapOf("action" to "data_fetch", "keyword" to text)
+          +            )
+          +        } catch (e: CancellationException) {
+          +            throw e
+          +        } catch (e: Exception) {
+          +            null
+          +        }
+          +        if (live == null || live.text.looksBlocked()) return emptyList()
+          +        return live.document.parseCards()
+          +    }
+          +
+          +    // ---------------------------------------------------------------------------------------------
+          +    // Novel page
+          +    // ---------------------------------------------------------------------------------------------
+          +
+          +    private fun novelTitle(document: Document): String? {
+          +        listOf(".series-titlex h2", ".series-title h2").forEach { selector ->
+          +            document.selectFirst(selector)?.text().orNullIfEmpty()?.let { return it }
+          +        }
+          +        // Only trust the page title on a page that is shaped like a novel page
+          +        if (document.selectFirst("[class*=series-]") != null) {
+          +            document.title()
+          +                .replace(Regex("^Baca Novel\\s+", RegexOption.IGNORE_CASE), "")
+          +                .replace(Regex("\\s*[-|]\\s*Sakuranovel.*$", RegexOption.IGNORE_CASE), "")
+          +                .orNullIfEmpty()?.let { return it }
+          +            listOf(".series-titlex", ".series-title").forEach { selector ->
+          +                document.selectFirst(selector)?.text().orNullIfEmpty()?.let { return it }
+          +            }
+          +        }
+          +        return null
+          +    }
+          +
+          +    /** The "Author", "Country" ... lines: <li><b>Author</b> <span>name</span></li> */
+          +    private fun infoValue(document: Document, label: String): String? {
+          +        val line = document.select(".series-infolist li")
+          +            .firstOrNull { it.selectFirst("b")?.text()?.contains(label, ignoreCase = true) == true }
+          +            ?: return null
+          +        val copy = line.clone()
+          +        copy.select("b").remove()
+          +        return copy.text().orNullIfEmpty()
+          +    }
+          +
+          +    private fun synopsisOf(document: Document): String? {
+          +        val box = document.selectFirst(".series-synops")
+          +        if (box != null) {
+          +            val paragraphs = box.select("p").mapNotNull { it.text().orNullIfEmpty() }
+          +            if (paragraphs.isNotEmpty()) return paragraphs.joinToString("\n\n")
+          +            box.text().orNullIfEmpty()?.let { return it.synopsis() }
+          +        }
+          +        return document.selectFirst("meta[name=description]")?.attr("content").orNullIfEmpty()
+          +    }
+          +
+          +    private fun statusOf(document: Document): String? {
+          +        val raw = listOf(".series-infoz .status", "span.status", ".status")
+          +            .firstNotNullOfOrNull { document.selectFirst(it)?.text().orNullIfEmpty() } ?: return null
+          +        return when {
+          +            raw.contains("tamat", true) || raw.contains("selesai", true) -> "completed"
+          +            raw.contains("berlanjut", true) || raw.contains("berjalan", true) -> "ongoing"
+          +            raw.contains("dihentikan", true) -> "dropped"
+          +            else -> raw
+          +        }
+          +    }
+          +
+          +    private fun chapterName(link: Element, novelName: String): String {
+          +        val raw = (link.select("span").firstOrNull { !it.hasClass("date") }?.text()).orNullIfEmpty()
+          +            ?: link.attr("title").orNullIfEmpty()
+          +            ?: link.text().orNullIfEmpty()
+          +            ?: ""
+          +        val name = raw.replace(suffixRegex, "").trim()
+          +        // "Lord of the Mysteries Chapter 5" reads better as "Chapter 5"
+          +        if (novelName.isNotEmpty() && name.startsWith(novelName, ignoreCase = true)) {
+          +            name.substring(novelName.length).trim(' ', '-', ':').takeIf { it.isNotEmpty() }
+          +                ?.let { return it }
+          +        }
+          +        return name.ifEmpty { raw }
+          +    }
+          +
+          +    /** Last resort: the group of links that looks like a list of chapters */
+          +    private fun guessChapterLinks(document: Document): List<Element> =
+          +        document.select("a[href]")
+          +            .filter { chapterUrlRegex.matches(it.attr("href").trim()) }
+          +            .groupBy { it.parent()?.parent() ?: it.parent() }
+          +            .values.maxByOrNull { it.size }.orEmpty()
+          +
+          +    private fun numberOf(chapter: ChapterData): Int? =
+          +        chapterNumberRegex.find(chapter.url.substringAfter("sakuranovel.id"))?.groupValues?.get(1)
+          +            ?.toIntOrNull()
+          +            ?: chapterNumberRegex.find(chapter.name)?.groupValues?.get(1)?.toIntOrNull()
+          +
+          +    private fun chaptersOf(document: Document, novelName: String): List<ChapterData> {
+          +        var links: List<Element> = emptyList()
+          +        for (selector in chapterSelectors) {
+          +            links = document.select(selector).filter { it.attr("href").isNotBlank() }
+          +            if (links.isNotEmpty()) break
+          +        }
+          +        if (links.isEmpty()) links = guessChapterLinks(document)
+          +
+          +        val seen = HashSet<String>()
+          +        val chapters = ArrayList<ChapterData>()
+          +        for (link in links) {
+          +            val href = link.attr("href").trim()
+          +            if (!seen.add(href)) continue
+          +            val date = (link.selectFirst(".date") ?: link.closest("li")?.selectFirst(".date"))
+          +                ?.text().orNullIfEmpty()
+          +            chapters.add(newChapterData(name = chapterName(link, novelName), url = href) {
+          +                dateOfRelease = date.orEmpty()
+          +            })
+          +        }
+          +
+          +        // The site lists the newest chapter first. The numbers in the addresses confirm it
+          +        val first = chapters.firstOrNull()?.let { numberOf(it) }
+          +        val last = chapters.lastOrNull()?.let { numberOf(it) }
+          +        val ascending = first != null && last != null && first < last
+          +        return if (ascending) chapters else chapters.reversed()
+          +    }
+          +
+          +    override suspend fun load(url: String): LoadResponse {
+          +        var novelUrl = url
+          +        if (seriesSlug(url) == null) {
+          +            // A chapter link: its "daftar isi" button leads to the novel
+          +            val toc = fetch(url)
+          +                .selectFirst(".pagi-toc a[href], .entry-pagination a[href*=/series/]")
+          +                ?.attr("href")
+          +            novelUrl = fixUrlNull(toc) ?: throw ErrorLoadingException("Ini bukan halaman novel SakuraNovel")
+          +        }
+          +
+          +        val document = fetch(novelUrl)
+          +        val title = novelTitle(document)
+          +            ?: throw ErrorLoadingException("Judul novel tidak ditemukan (${describe(document)})")
+          +        val chapters = chaptersOf(document, title)
+          +        if (chapters.isEmpty()) {
+          +            throw ErrorLoadingException("Daftar bab tidak ditemukan (${describe(document)})")
+          +        }
+          +        val cover = document.selectFirst(".series-thumb img")?.let { imageOf(it) }
+          +            ?: fixUrlNull(document.selectFirst("meta[property=og:image]")?.attr("content"))
+          +        val genres = document.select(".series-genres a").mapNotNull { it.text().orNullIfEmpty() }
+          +
+          +        return newStreamResponse(name = title, url = novelUrl, data = chapters) {
+          +            posterUrl = cover
+          +            author = infoValue(document, "Author")
+          +            score = Score.from10(document.selectFirst("span[itemprop=ratingValue]")?.text())
+          +            synopsis = synopsisOf(document).orEmpty()
+          +            tags = genres
+          +            setStatus(statusOf(document))
+          +        }
+          +    }
+          +
+          +    // ---------------------------------------------------------------------------------------------
+          +    // Chapter text
+          +    // ---------------------------------------------------------------------------------------------
+          +
+          +    private fun Element.isPromo(): Boolean {
+          +        val text = text().lowercase()
+          +        return text.contains(PROMO) || (text.length < 100 && text.contains("sakuranovel"))
+          +    }
+          +
+          +    /** The paragraphs inside a block, without the ads and the promo line of the site */
+          +    private fun paragraphsOf(container: Element): String? {
+          +        // A copy inside a wrapper, so that the block itself can go too when it is an ad block
+          +        val box = Element("div")
+          +        box.appendChild(container.clone())
+          +        box.select(JUNK).remove()
+          +        val paragraphs = box.select("p")
+          +            .filter { it.parent()?.closest("p") == null }
+          +            .filter { (it.text().isNotBlank() || it.selectFirst("img") != null) && !it.isPromo() }
+          +        if (paragraphs.isNotEmpty()) return paragraphs.joinToString("<br>") { it.outerHtml() }
+          +
+          +        // No paragraphs at all, the lines are separated by <br>
+          +        if (box.text().isBlank()) return null
+          +        return box.html()
+          +            .replace(Regex("[^<>]{0,5}$PROMO[^<>]{0,5}", RegexOption.IGNORE_CASE), "")
+          +            .ifBlank { null }
+          +    }
+          +
+          +    /** The block that holds the most text which is not a link, when nothing else is known */
+          +    private fun bestBlock(document: Document): String? {
+          +        val body = document.body()
+          +        body.select("script, style, noscript, iframe, form, select, button, input, nav, header, footer, svg, ins")
+          +            .remove()
+          +
+          +        val scores = IdentityHashMap<Element, Double>()
+          +        for (element in body.getAllElements()) {
+          +            val length = element.ownText().trim().length
+          +            if (length == 0 || element.closest("a") != null) continue
+          +            var block: Element? = element
+          +            while (block != null && block.tagName() !in blockTags) block = block.parent()
+          +            // Paragraphs count for the block that holds them
+          +            if (block?.tagName() == "p") block = block.parent()
+          +            val target = block ?: continue
+          +            scores[target] = (scores[target] ?: 0.0) + length
+          +            target.parent()?.let { scores[it] = (scores[it] ?: 0.0) + length / 2.0 }
+          +        }
+          +        val story = scores.maxByOrNull { it.value }?.key ?: return null
+          +        story.select("a").remove()
+          +        if (story.text().length < 120) return null
+          +        return paragraphsOf(story)
+          +    }
+          +
+          +    private fun storyOf(document: Document): String? {
+          +        // 1. The wrapper of the text, found by the names the site has used for it
+          +        for (selector in storyWrappers) {
+          +            val box = document.selectFirst(selector) ?: continue
+          +            paragraphsOf(box)?.let { return it }
+          +        }
+          +
+          +        // 2. Chapters pasted as markdown, one element per paragraph
+          +        val markdown = document.select("p.ds-markdown-paragraph")
+          +            .filter { it.text().isNotBlank() && !it.isPromo() }
+          +        if (markdown.isNotEmpty()) return markdown.joinToString("<br>") { it.outerHtml() }
+          +
+          +        // 3. The layout from before the redesign
+          +        val old = document.select("div.content > div.container > div > *")
+          +            .filter { (it.text().isNotBlank() || it.selectFirst("img") != null) && !it.isPromo() }
+          +        if (old.isNotEmpty()) return old.joinToString("<br>") { it.outerHtml() }
+          +
+          +        // 4. The first block with text between the two navigation bars (above and below the text).
+          +        //    An empty decoy can sit in front of it. With one bar only, what follows it is the footer
+          +        val bars = document.select(".entry-pagination")
+          +        if (bars.size >= 2) {
+          +            var sibling = bars.first()?.nextElementSibling()
+          +            while (sibling != null) {
+          +                if (sibling.hasClass("entry-pagination") || sibling.selectFirst(".entry-pagination") != null) break
+          +                paragraphsOf(sibling)?.let { return it }
+          +                sibling = sibling.nextElementSibling()
+          +            }
+          +        }
+          +
+          +        // 5. Whatever block holds most of the text
+          +        return bestBlock(document)
+          +    }
+          +
+          +    override suspend fun loadHtml(url: String): String? {
+          +        val document = fetch(url)
+          +        return storyOf(document)
+          +            ?: throw ErrorLoadingException("Isi bab tidak ditemukan (${describe(document)})")
+          +    }
+           }
           diff --git a/app/src/main/java/com/lagradost/quicknovel/util/Apis.kt b/app/src/main/java/com/lagradost/quicknovel/util/Apis.kt
           index c457eed..6e93e9b 100644
           --- a/app/src/main/java/com/lagradost/quicknovel/util/Apis.kt
@@ -495,17 +1042,17 @@ jobs:
           +        android:pathData="M10,17H19V19H10ZM10,22H19V24H10ZM10,27H16V29H10ZM29,17H38V19H29ZM29,22H38V24H29ZM29,27H35V29H29Z" />
           +</vector>
           AKHIR_PATCH
-          git apply --whitespace=nowarn "$RUNNER_TEMP/novelid.patch"
+          git apply --whitespace=nowarn "$RUNNER_TEMP/quicknovel.patch"
 
       - name: Build APK
         run: |
           mkdir -p "$ANDROID_USER_HOME"
           ./gradlew assembleDebug --no-daemon
-          cp "$(find app/build/outputs/apk/debug -name '*.apk' | head -n 1)" QuickNovel-NovelID.apk
+          cp "$(find app/build/outputs/apk/debug -name '*.apk' | head -n 1)" QuickNovel-NovelID-Sakura.apk
 
       - name: Unggah APK
         uses: actions/upload-artifact@v7
         with:
-          path: QuickNovel-NovelID.apk
+          path: QuickNovel-NovelID-Sakura.apk
           archive: false
           if-no-files-found: error
